@@ -1,0 +1,102 @@
+version: "3.9"
+
+# 서비스 구성 (기능명세서 §11.7)
+#
+#  nginx    – 리버스 프록시 (포트 80)
+#  backend  – Django DRF / Gunicorn
+#  worker   – 입장 허용 워커 (management command)
+#  frontend – Next.js
+#  redis    – 큐/상태 저장소
+
+x-backend-env: &backend-env
+  DJANGO_SETTINGS_MODULE: config.settings
+  REDIS_URL: redis://redis:6379/0
+  MAX_CONCURRENT: ${MAX_CONCURRENT:-10}
+  MAX_ACTIVE_SESSIONS: ${MAX_ACTIVE_SESSIONS:-1}
+  ADMIT_RATE_PER_SEC: ${ADMIT_RATE_PER_SEC:-5}
+  INVITED_TTL_SECONDS: ${INVITED_TTL_SECONDS:-45}
+  ACTIVE_TTL_SECONDS: ${ACTIVE_TTL_SECONDS:-300}
+  JOB_TTL_WAITING_SECONDS: ${JOB_TTL_WAITING_SECONDS:-1800}
+  JOB_TTL_ADMITTED_SECONDS: ${JOB_TTL_ADMITTED_SECONDS:-600}
+  AVG_PROCESSING_SECONDS: ${AVG_PROCESSING_SECONDS:-5}
+  RECOMMENDED_POLL_INTERVAL_MS: ${RECOMMENDED_POLL_INTERVAL_MS:-2000}
+  ALLOWED_HOSTS: "*"
+
+services:
+  redis:
+    image: redis:7.2-alpine
+    restart: unless-stopped
+    # noeviction: 메모리 부족 시 데이터를 무음으로 삭제하지 않고 에러를 반환한다.
+    # allkeys-lru 는 Job 데이터 자체를 삭제할 수 있어 대기열 정합성이 깨진다.
+    command: redis-server --maxmemory 512mb --maxmemory-policy noeviction
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    command: >
+      gunicorn config.wsgi:application
+        --bind 0.0.0.0:8000
+        --workers 4
+        --worker-class sync
+        --timeout 60
+        --access-logfile -
+        --error-logfile -
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/api/queue/stats/')\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      <<: *backend-env
+    command: python manage.py run_worker
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      NEXT_PUBLIC_API_URL: /api/queue
+      NEXT_PUBLIC_API_BASE_URL: http://backend:8000
+      NODE_ENV: production
+    depends_on:
+      backend:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.25-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - backend
+      - frontend
+
+volumes:
+  redis_data:
